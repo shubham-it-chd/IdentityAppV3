@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using IdentityAppV3.Models;
 using IdentityAppV3.Services;
 using System.Security.Claims;
@@ -9,23 +11,20 @@ namespace IdentityAppV3.Controllers
 {
     [ApiController]
     [Route("[controller]")]
-    public class AuthController : ControllerBase
+    public class AuthController : BaseController
     {
-        private readonly UserManager<ApplicationUser> _userManager;
         private readonly SignInManager<ApplicationUser> _signInManager;
         private readonly IJwtService _jwtService;
-        private readonly ILogger<AuthController> _logger;
 
         public AuthController(
             UserManager<ApplicationUser> userManager,
             SignInManager<ApplicationUser> signInManager,
             IJwtService jwtService,
-            ILogger<AuthController> logger)
+            ILogger<BaseController> logger)
+            : base(userManager, logger)
         {
-            _userManager = userManager;
             _signInManager = signInManager;
             _jwtService = jwtService;
-            _logger = logger;
         }
 
         [HttpGet("saml2-callback")]
@@ -111,35 +110,64 @@ namespace IdentityAppV3.Controllers
                     }
                 }
 
-                // Generate JWT and refresh tokens
+                // Create claims for cookie authentication
                 var roles = await _userManager.GetRolesAsync(applicationUser);
-                var jwtToken = await _jwtService.GenerateJwtTokenAsync(applicationUser, roles);
-                var refreshToken = await _jwtService.GenerateRefreshTokenAsync();
-
-                // Save tokens to database
-                var tokensSaved = await _jwtService.SaveTokensAsync(applicationUser, jwtToken, refreshToken);
-                if (!tokensSaved)
+                var claims = new List<Claim>
                 {
-                    _logger.LogError("Failed to save tokens for user {UserId}", applicationUser.Id);
-                    return StatusCode(500, "Failed to save authentication tokens");
+                    new Claim(ClaimTypes.NameIdentifier, applicationUser.Id),
+                    new Claim(ClaimTypes.Name, applicationUser.UserName ?? ""),
+                    new Claim(ClaimTypes.Email, applicationUser.Email ?? ""),
+                    new Claim("sub", applicationUser.Id),
+                    new Claim("session_start", DateTime.UtcNow.ToString("O")),
+                    new Claim("last_updated", DateTime.UtcNow.ToString("O")),
+                    new Claim("user_agent", HttpContext.Request.Headers.UserAgent.ToString()),
+                    new Claim("login_method", "SAML2")
+                };
+
+                // Add user properties
+                if (!string.IsNullOrEmpty(applicationUser.FirstName))
+                    claims.Add(new Claim(ClaimTypes.GivenName, applicationUser.FirstName));
+                
+                if (!string.IsNullOrEmpty(applicationUser.LastName))
+                    claims.Add(new Claim(ClaimTypes.Surname, applicationUser.LastName));
+
+                if (!string.IsNullOrEmpty(applicationUser.SamlSubject))
+                    claims.Add(new Claim("saml_subject", applicationUser.SamlSubject));
+
+                // Add roles
+                foreach (var role in roles)
+                {
+                    claims.Add(new Claim(ClaimTypes.Role, role));
                 }
 
-                _logger.LogInformation("Successfully generated and saved tokens for user {Email}", email);
+                // Create claims identity and sign in with cookie
+                var claimsIdentity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
+                var claimsPrincipal = new ClaimsPrincipal(claimsIdentity);
 
-                // Return tokens as JSON response
+                var authProperties = new AuthenticationProperties
+                {
+                    IsPersistent = true,
+                    ExpiresUtc = DateTimeOffset.UtcNow.AddMinutes(60),
+                    IssuedUtc = DateTimeOffset.UtcNow
+                };
+
+                await HttpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, claimsPrincipal, authProperties);
+
+                _logger.LogInformation("Successfully signed in user {Email} with cookie authentication", email);
+
+                // Return success response
                 return Ok(new
                 {
-                    access_token = jwtToken,
-                    refresh_token = refreshToken,
-                    token_type = "Bearer",
-                    expires_in = TimeSpan.FromMinutes(60).TotalSeconds, // Should match JWT expiry
+                    message = "Authentication successful",
                     user = new
                     {
                         id = applicationUser.Id,
                         email = applicationUser.Email,
                         firstName = applicationUser.FirstName,
                         lastName = applicationUser.LastName
-                    }
+                    },
+                    authenticated = true,
+                    timestamp = DateTime.UtcNow
                 });
             }
             catch (Exception ex)
@@ -149,99 +177,37 @@ namespace IdentityAppV3.Controllers
             }
         }
 
-        [HttpPost("refresh-token")]
-        [AllowAnonymous]
-        public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenRequest request)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(request.RefreshToken))
-                {
-                    return BadRequest("Refresh token is required");
-                }
-
-                // Validate refresh token
-                var isValidRefreshToken = await _jwtService.ValidateRefreshTokenAsync(request.RefreshToken);
-                if (!isValidRefreshToken)
-                {
-                    return Unauthorized("Invalid refresh token");
-                }
-
-                // Get user from expired JWT token
-                var principal = _jwtService.GetPrincipalFromExpiredToken(request.AccessToken);
-                var userId = principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-
-                if (string.IsNullOrEmpty(userId))
-                {
-                    return Unauthorized("Invalid access token");
-                }
-
-                var user = await _userManager.FindByIdAsync(userId);
-                if (user == null)
-                {
-                    return Unauthorized("User not found");
-                }
-
-                // Generate new tokens
-                var roles = await _userManager.GetRolesAsync(user);
-                var newJwtToken = await _jwtService.GenerateJwtTokenAsync(user, roles);
-                var newRefreshToken = await _jwtService.GenerateRefreshTokenAsync();
-
-                // Revoke old refresh token
-                await _jwtService.RevokeRefreshTokenAsync(request.RefreshToken);
-
-                // Save new tokens
-                var tokensSaved = await _jwtService.SaveTokensAsync(user, newJwtToken, newRefreshToken);
-                if (!tokensSaved)
-                {
-                    return StatusCode(500, "Failed to save new tokens");
-                }
-
-                return Ok(new
-                {
-                    access_token = newJwtToken,
-                    refresh_token = newRefreshToken,
-                    token_type = "Bearer",
-                    expires_in = TimeSpan.FromMinutes(60).TotalSeconds
-                });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error refreshing token");
-                return StatusCode(500, "Internal server error");
-            }
-        }
-
-        [HttpPost("revoke-token")]
+        [HttpPost("logout")]
         [Authorize]
-        public async Task<IActionResult> RevokeToken([FromBody] RevokeTokenRequest request)
+        public async Task<IActionResult> Logout()
         {
             try
             {
-                var revoked = await _jwtService.RevokeRefreshTokenAsync(request.RefreshToken);
-                if (!revoked)
-                {
-                    return BadRequest("Invalid refresh token");
-                }
+                LogUserActivity("Logout");
 
-                return Ok(new { message = "Token revoked successfully" });
+                await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+
+                return SuccessResponse(message: "Logout successful");
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error revoking token");
+                _logger.LogError(ex, "Error during logout for user {UserId}", CurrentUserId);
                 return StatusCode(500, "Internal server error");
             }
         }
-    }
 
-    public class RefreshTokenRequest
-    {
-        public string AccessToken { get; set; } = string.Empty;
-        public string RefreshToken { get; set; } = string.Empty;
-    }
-
-    public class RevokeTokenRequest
-    {
-        public string RefreshToken { get; set; } = string.Empty;
+        [HttpGet("access-denied")]
+        [AllowAnonymous]
+        public IActionResult AccessDenied()
+        {
+            _logger.LogWarning("Access denied endpoint accessed");
+            
+            return Ok(new
+            {
+                message = "Access denied",
+                error = "You do not have permission to access this resource",
+                timestamp = DateTime.UtcNow
+            });
+        }
     }
 }

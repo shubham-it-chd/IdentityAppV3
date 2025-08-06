@@ -1,29 +1,32 @@
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using IdentityAppV3.Models;
 using System.Security.Claims;
 
 namespace IdentityAppV3.Controllers
 {
     [ApiController]
     [Route("[controller]")]
-    public class HomeController : ControllerBase
+    public class HomeController : BaseController
     {
-        private readonly ILogger<HomeController> _logger;
-
-        public HomeController(ILogger<HomeController> logger)
+        public HomeController(UserManager<ApplicationUser> userManager, ILogger<BaseController> logger)
+            : base(userManager, logger)
         {
-            _logger = logger;
         }
 
         [HttpGet]
         [AllowAnonymous]
         public IActionResult Get()
         {
+            LogUserActivity("Home page accessed");
+            
             return Ok(new
             {
-                message = "Welcome to IdentityAppV3 - ASP.NET Core Identity with SAML2 and JWT",
+                message = "Welcome to IdentityAppV3 - ASP.NET Core Identity with SAML2 and Cookie Authentication",
                 timestamp = DateTime.UtcNow,
-                authenticated = User.Identity?.IsAuthenticated ?? false
+                authenticated = IsAuthenticated,
+                user = IsAuthenticated ? GetCurrentUserInfo() : null
             });
         }
 
@@ -31,19 +34,22 @@ namespace IdentityAppV3.Controllers
         [Authorize]
         public IActionResult GetProtected()
         {
-            var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-            var email = User.FindFirst(ClaimTypes.Email)?.Value;
-            var roles = User.FindAll(ClaimTypes.Role).Select(c => c.Value).ToList();
+            LogUserActivity("Protected endpoint accessed");
 
-            return Ok(new
-            {
-                message = "This is a protected endpoint",
-                userId = userId,
-                email = email,
-                roles = roles,
-                claims = User.Claims.Select(c => new { c.Type, c.Value }).ToList(),
-                timestamp = DateTime.UtcNow
-            });
+            return SuccessResponse(
+                data: new
+                {
+                    message = "This is a protected endpoint",
+                    claims = CurrentUserClaims.Select(c => new { c.Type, c.Value }).ToList(),
+                    sessionInfo = new
+                    {
+                        sessionStart = CurrentUserSessionStart,
+                        loginMethod = CurrentUserLoginMethod,
+                        lastUpdated = CurrentUserLastUpdated
+                    }
+                },
+                message: "Protected resource accessed successfully"
+            );
         }
 
         [HttpGet("saml-login")]
@@ -52,6 +58,70 @@ namespace IdentityAppV3.Controllers
         {
             // This will redirect to the SAML2 Identity Provider
             return Challenge("Saml2");
+        }
+
+        [HttpGet("user-profile")]
+        [Authorize]
+        public async Task<IActionResult> GetUserProfile()
+        {
+            LogUserActivity("User profile accessed");
+
+            // Get fresh user data from database
+            var user = await GetCurrentUserAsync();
+            if (user == null)
+            {
+                return UnauthorizedResponse("User not found");
+            }
+
+            // Get fresh roles from database
+            var roles = await GetCurrentUserRolesAsync();
+
+            return SuccessResponse(
+                data: new
+                {
+                    profile = new
+                    {
+                        id = user.Id,
+                        userName = user.UserName,
+                        email = user.Email,
+                        firstName = user.FirstName,
+                        lastName = user.LastName,
+                        emailConfirmed = user.EmailConfirmed,
+                        phoneNumber = user.PhoneNumber,
+                        samlSubject = user.SamlSubject,
+                        lockoutEnd = user.LockoutEnd,
+                        accessFailedCount = user.AccessFailedCount
+                    },
+                    roles = roles,
+                    claimsInfo = new
+                    {
+                        rolesFromClaims = CurrentUserRoles.ToList(),
+                        sessionStart = CurrentUserSessionStart,
+                        loginMethod = CurrentUserLoginMethod,
+                        lastUpdated = CurrentUserLastUpdated
+                    }
+                },
+                message: "User profile retrieved successfully"
+            );
+        }
+
+        [HttpGet("user-roles-check")]
+        [Authorize]
+        public IActionResult CheckUserRoles()
+        {
+            LogUserActivity("User roles check");
+
+            return SuccessResponse(
+                data: new
+                {
+                    hasAdminRole = CurrentUserHasRole("Admin"),
+                    hasUserRole = CurrentUserHasRole("User"),
+                    hasAnyManagerRole = CurrentUserHasAnyRole("Manager", "Admin", "SuperAdmin"),
+                    hasAllBasicRoles = CurrentUserHasAllRoles("User", "BasicAccess"),
+                    allRoles = CurrentUserRoles.ToList()
+                },
+                message: "Role check completed"
+            );
         }
     }
 }
