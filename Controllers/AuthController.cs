@@ -15,16 +15,19 @@ namespace IdentityAppV3.Controllers
     {
         private readonly SignInManager<ApplicationUser> _signInManager;
         private readonly IJwtService _jwtService;
+        private readonly ISaml2Service _saml2Service;
 
         public AuthController(
             UserManager<ApplicationUser> userManager,
             SignInManager<ApplicationUser> signInManager,
             IJwtService jwtService,
+            ISaml2Service saml2Service,
             ILogger<BaseController> logger)
             : base(userManager, logger)
         {
             _signInManager = signInManager;
             _jwtService = jwtService;
+            _saml2Service = saml2Service;
         }
 
         [HttpGet("saml2-callback")]
@@ -153,6 +156,15 @@ namespace IdentityAppV3.Controllers
 
                 await HttpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, claimsPrincipal, authProperties);
 
+                // Create SAML2 session tracking
+                var sessionIndex = Guid.NewGuid().ToString();
+                var idpEntityId = user.FindFirst("idp_entity_id")?.Value;
+                await _saml2Service.CreateSessionAsync(applicationUser.Id, sessionIndex, nameIdentifier ?? email, idpEntityId);
+
+                // Log SAML2 audit event
+                await _saml2Service.LogAuditEventAsync("Login", applicationUser.Id, nameIdentifier, 
+                    sessionIndex, idpEntityId, true, null, email);
+
                 _logger.LogInformation("Successfully signed in user {Email} with cookie authentication", email);
 
                 // Return success response
@@ -167,6 +179,7 @@ namespace IdentityAppV3.Controllers
                         lastName = applicationUser.LastName
                     },
                     authenticated = true,
+                    sessionIndex = sessionIndex,
                     timestamp = DateTime.UtcNow
                 });
             }
@@ -185,6 +198,13 @@ namespace IdentityAppV3.Controllers
             {
                 LogUserActivity("Logout");
 
+                // End all SAML2 sessions for user
+                if (!string.IsNullOrEmpty(CurrentUserId))
+                {
+                    await _saml2Service.EndAllUserSessionsAsync(CurrentUserId);
+                    await _saml2Service.LogAuditEventAsync("Logout", CurrentUserId, null, null, null, true);
+                }
+
                 await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
 
                 return SuccessResponse(message: "Logout successful");
@@ -192,6 +212,7 @@ namespace IdentityAppV3.Controllers
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error during logout for user {UserId}", CurrentUserId);
+                await _saml2Service.LogAuditEventAsync("Logout", CurrentUserId, null, null, null, false, ex.Message);
                 return StatusCode(500, "Internal server error");
             }
         }
